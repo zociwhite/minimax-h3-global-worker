@@ -49,7 +49,8 @@ RUN bash -c 'cd /opt/comfyui-baked/custom_nodes && for node_dir in */; do \
     done' && \
     pip install --no-cache-dir --no-deps "transformers>=5.2.0" && \
     pip install --no-cache-dir 'runpod>=1.12' requests boto3 "huggingface_hub[cli]" hf_transfer && \
-    pip cache purge
+    pip cache purge && \
+    find /usr /opt -name build_sam.py -exec sed -i 's|torch\.load(f)|torch.load(f, weights_only=False)|' {} + || true
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Model dirs (empty — real models come from the network volume via

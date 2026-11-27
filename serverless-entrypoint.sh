@@ -1,11 +1,11 @@
 #!/bin/bash
-# Global-Volume-Safe Serverless Worker Entrypoint for MiniMax H3 (Video + Image)
-# - Does NOT use flock or symlinks on /runpod-volume (Global Volume is object-backed)
-# - Keeps TensorRT engines & ComfyUI runtime on local container disk (/workspace)
+# Fast Global-Volume-Safe Serverless Worker Entrypoint for MiniMax H3
+# - Symlinks /opt/comfyui-baked -> /workspace/runpod-slim/ComfyUI (no slow cp -a)
 # - Mounts /runpod-volume/models read-only via extra_model_paths.yaml
+# - No flock, no symlinks into /runpod-volume, no runtime find/sed
 set -e
 
-export PATH="/workspace/runpod-slim/ComfyUI/.venv-${VENV_SUFFIX:-cu130}/bin:$PATH"
+export PATH="/workspace/runpod-slim/ComfyUI/.venv-${VENV_SUFFIX:-cu130}/bin:/opt/comfyui-baked/.venv-${VENV_SUFFIX:-cu130}/bin:$PATH"
 
 PREP_DONE="${PREP_DONE:-/tmp/comfy-prep.done}"
 rm -f "$PREP_DONE"
@@ -17,10 +17,11 @@ rm -f "$PREP_DONE"
     COMFYUI_DIR="/workspace/runpod-slim/ComfyUI"
     BAKED="/opt/comfyui-baked"
 
-    if [ ! -f "$COMFYUI_DIR/main.py" ]; then
-        echo "Materializing baked ComfyUI into local container workspace..."
-        mkdir -p "$COMFYUI_DIR"
-        cp -a "$BAKED/." "$COMFYUI_DIR/"
+    if [ ! -e "$COMFYUI_DIR/main.py" ]; then
+        echo "Linking baked ComfyUI into local container workspace..."
+        mkdir -p /workspace/runpod-slim
+        rm -rf "$COMFYUI_DIR"
+        ln -sfn "$BAKED" "$COMFYUI_DIR"
     fi
 
     cat > "$COMFYUI_DIR/extra_model_paths.yaml" << 'YAML'
@@ -42,9 +43,6 @@ runpod_volume:
   sams: sams
   upscale_models: upscale_models
 YAML
-
-    # PyTorch >= 2.6 weights_only=False patch for SAMLoader
-    find /usr /opt -name build_sam.py -exec sed -i 's|torch\.load(f)|torch.load(f, weights_only=False)|' {} + || true
 ) &
 
 exec python3 /opt/serverless/handler.py
