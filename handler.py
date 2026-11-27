@@ -60,6 +60,16 @@ S3_PREFIX = os.environ.get("S3_OUTPUT_PREFIX", "outputs")
 PREP_DONE = os.environ.get("PREP_DONE", "/tmp/comfy-prep.done")
 PREP_TIMEOUT_S = int(os.environ.get("COMFY_PREP_TIMEOUT_S", "900"))
 
+_T0 = time.time()
+_PHASES = []
+_GEN_LOCK = None
+
+
+def _phase(name):
+    t = round(time.time() - _T0, 1)
+    _PHASES.append({"phase": name, "t": t})
+    print(f"[phase] {name} +{t}s", flush=True)
+
 # Config → unet filename needle + sampler values (mirrors chat_service.py _MINIMAX_CONFIGS)
 MINIMAX_CONFIGS = {
     # PRISM (Singularity x 10Eros merge): 8 steps sharp, euler/beta, shift 12/3
@@ -162,11 +172,16 @@ def _boot_in_bg():
     # network volume). Real jobs wait on _BOOT_DONE via _ensure_comfy().
     global _BOOT_ERR
     try:
+        _phase("sync_workflows")
         _sync_workflows()
+        _phase("wait_prep")
         _wait_prep()
+        _phase("boot_comfy")
         _boot_comfy()
+        _phase("comfy_ready")
     except Exception as exc:
         _BOOT_ERR = exc
+        _phase("comfy_failed")
         print(f"[handler] ComfyUI boot failed: {exc}", flush=True)
     finally:
         _BOOT_DONE.set()
@@ -724,7 +739,27 @@ def _interrupt_prompt(prompt_id):
             print(f"[handler] {path} failed during cancel: {exc}", flush=True)
 
 
-async def _queue_and_wait(prompt):
+async def _progress(job, msg):
+    if not job:
+        return
+    try:
+        await asyncio.to_thread(runpod.serverless.progress_update, job, str(msg)[:300])
+    except Exception:
+        pass
+
+
+def _tail_comfy_log(n=80):
+    p = Path("/workspace/comfy.log")
+    if not p.is_file():
+        return []
+    try:
+        lines = p.read_text(errors="replace").splitlines()
+        return lines[-n:]
+    except Exception as exc:
+        return [f"log read error: {exc}"]
+
+
+async def _queue_and_wait(prompt, job=None):
     # Async + awaited sleeps: the runpod SDK stops a job by cancelling its
     # task, so the CancelledError can only be delivered at an await — a sync
     # handler would freeze the event loop and never see the stop signal.
@@ -732,7 +767,9 @@ async def _queue_and_wait(prompt):
     resp = json.loads(await asyncio.to_thread(
         _http, "/prompt", {"prompt": prompt, "client_id": client_id}, 60))
     prompt_id = resp["prompt_id"]
-    deadline = time.time() + JOB_TIMEOUT_S
+    t_start = time.time()
+    deadline = t_start + JOB_TIMEOUT_S
+    last_prog = 0.0
     try:
         while time.time() < deadline:
             hist = json.loads(await asyncio.to_thread(_http, f"/history/{prompt_id}", None, 30))
@@ -742,6 +779,12 @@ async def _queue_and_wait(prompt):
                 raise RuntimeError(f"ComfyUI job failed: {' | '.join(msgs)[:800]}")
             if entry and entry.get("status", {}).get("completed"):
                 return entry
+            now = time.time()
+            if job and now - last_prog >= 15:
+                last_prog = now
+                tail = [l.strip() for l in _tail_comfy_log(20) if l.strip()]
+                last_line = tail[-1] if tail else "running"
+                await _progress(job, f"{int(now - t_start)}s: {last_line}")
             await asyncio.sleep(3)
     except asyncio.CancelledError:
         # Even if this await gets cancelled again, the orphan thread still
@@ -848,56 +891,124 @@ def _collect_outputs(history_entry, prompt, job, inline_used):
     return out, texts
 
 
+_DIAG_MODELS = (
+    "minimax_h3_image_pruned_int8_convrot.safetensors",
+    "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+    "minimax_h3_image_vae_fp16.safetensors",
+    "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-Q6_K.gguf",
+)
+
+
+def _diag_health(inputs):
+    try:
+        gpu = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader"],
+            timeout=5, stderr=subprocess.STDOUT, text=True,
+        ).strip()
+    except Exception as exc:
+        gpu = f"error: {exc}"
+
+    search_roots = [d for d in ("/runpod-volume/models", "/runpod-volume/LLM") if os.path.isdir(d)]
+    models = {}
+    for name in _DIAG_MODELS:
+        found = None
+        for root in search_roots:
+            try:
+                hits = glob.glob(f"{root}/**/{name}", recursive=True)
+                if hits:
+                    p = hits[0]
+                    found = {"path": p, "size_gb": round(os.path.getsize(p) / (1024 ** 3), 2)}
+                    break
+            except Exception:
+                pass
+        models[name] = found
+
+    resp = {
+        "status": "ok",
+        "uptime_s": round(time.time() - _T0, 1),
+        "phases": list(_PHASES),
+        "comfyui": "failed" if _BOOT_ERR else ("ready" if _BOOT_DONE.is_set() else "booting"),
+        "comfyui_error": str(_BOOT_ERR) if _BOOT_ERR else None,
+        "workflows": sorted({p.name for d in (WF_SYNC_DIR, WORKFLOWS_DIR) for p in d.glob("*.json")}),
+        "volume_mounted": os.path.isdir("/runpod-volume"),
+        "gpu": gpu,
+        "models": models,
+    }
+    if inputs.get("read_test"):
+        dit = models.get("minimax_h3_image_pruned_int8_convrot.safetensors")
+        if dit and os.path.isfile(dit["path"]):
+            try:
+                target = 2 * 1024 * 1024 * 1024
+                chunk = 64 * 1024 * 1024
+                total = 0
+                t0 = time.time()
+                with open(dit["path"], "rb") as f:
+                    while total < target:
+                        buf = f.read(chunk)
+                        if not buf:
+                            break
+                        total += len(buf)
+                dt = max(time.time() - t0, 0.001)
+                resp["read_MBps"] = round((total / (1024 * 1024)) / dt, 1)
+            except Exception as exc:
+                resp["read_MBps"] = f"error: {exc}"
+        else:
+            resp["read_MBps"] = None
+    if inputs.get("log"):
+        resp["comfy_log_tail"] = _tail_comfy_log(80)
+    return resp
+
+
 async def handler(job):
+    global _GEN_LOCK
+    if _GEN_LOCK is None:
+        _GEN_LOCK = asyncio.Lock()
     print(f"[handler] job {job.get('id')} received", flush=True)
     inputs = job.get("input") or {}
     if inputs.get("action") == "health":
-        # Hub smoke test: answers 200 without touching ComfyUI or models, so it
-        # also works on an endpoint deployed without the network volume.
-        return {
-            "status": "ok",
-            "comfyui": "failed" if _BOOT_ERR else ("ready" if _BOOT_DONE.is_set() else "booting"),
-            "comfyui_error": str(_BOOT_ERR) if _BOOT_ERR else None,
-            "workflows": sorted({p.name for d in (WF_SYNC_DIR, WORKFLOWS_DIR) for p in d.glob("*.json")}),
-            "volume_mounted": os.path.isdir("/runpod-volume"),
-        }
-    # Any real workload needs ComfyUI — wait for the background boot first.
-    await _ensure_comfy()
-    _prune_volume_outputs()
-    # _patch uploads input media (blocking, up to minutes for video) — run it
-    # off-thread so a cancel signal can still be delivered during uploads.
-    if isinstance(inputs.get("prompt_graph"), dict):
-        # Raw API-format graph shipped inside the job (ForgeHub mode): the same
-        # _patch applies — media upload, config preset, unet/lora needle, prompt.
-        prompt = await asyncio.to_thread(_patch, inputs["prompt_graph"], inputs)
-    else:
-        wf = _load_workflow(inputs.get("workflow") or "")
-        prompt = await asyncio.to_thread(_patch, wf, inputs)
-    prompt = _apply_node_params(prompt, inputs.get("params"))
-    print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
-    started = time.time()
-    comfy_log = Path("/workspace/comfy.log")
-    log_mark = comfy_log.stat().st_size if comfy_log.is_file() else 0
-    history = await _queue_and_wait(prompt)
-    print(f"[handler] comfy execution took {time.time() - started:.1f}s", flush=True)
-    inline_used = [0]
-    outputs, texts = await asyncio.to_thread(_collect_outputs, history, prompt, job, inline_used)
-    try:  # surface ComfyUI warnings/errors from this job in the worker log
-        with open(comfy_log, "rb") as f:
-            f.seek(log_mark)
-            interesting = [l for l in f.read().decode(errors="replace").splitlines()
-                           if re.search(r"warn|error|missing|unexpected|fail|dtype|clip|traceback", l, re.I)]
-            for l in interesting[-40:]:
-                print(f"[comfy] {l}", flush=True)
-    except Exception:
-        pass
-    if not outputs:
-        outputs = _collect_new_files(started, job, inline_used)
-        print(f"[handler] fallback sweep — {len(outputs)} file(s) in output/", flush=True)
-    print(f"[handler] done — {len(outputs)} output(s)", flush=True)
-    return {"outputs": outputs, "texts": texts}
+        # Hub smoke test / live diag: runs concurrently without touching ComfyUI or _GEN_LOCK.
+        return await asyncio.to_thread(_diag_health, inputs)
+    async with _GEN_LOCK:
+        cur_phase = _PHASES[-1]["phase"] if _PHASES else "init"
+        await _progress(job, f"waiting comfy boot (phase={cur_phase})")
+        await _ensure_comfy()
+        _prune_volume_outputs()
+        await _progress(job, "patching/uploading")
+        # _patch uploads input media (blocking, up to minutes for video) — run it
+        # off-thread so a cancel signal can still be delivered during uploads.
+        if isinstance(inputs.get("prompt_graph"), dict):
+            # Raw API-format graph shipped inside the job (ForgeHub mode): the same
+            # _patch applies — media upload, config preset, unet/lora needle, prompt.
+            prompt = await asyncio.to_thread(_patch, inputs["prompt_graph"], inputs)
+        else:
+            wf = _load_workflow(inputs.get("workflow") or "")
+            prompt = await asyncio.to_thread(_patch, wf, inputs)
+        prompt = _apply_node_params(prompt, inputs.get("params"))
+        print(f"[handler] queuing prompt ({len(prompt)} nodes)", flush=True)
+        await _progress(job, "queued in comfy")
+        started = time.time()
+        comfy_log = Path("/workspace/comfy.log")
+        log_mark = comfy_log.stat().st_size if comfy_log.is_file() else 0
+        history = await _queue_and_wait(prompt, job)
+        print(f"[handler] comfy execution took {time.time() - started:.1f}s", flush=True)
+        inline_used = [0]
+        outputs, texts = await asyncio.to_thread(_collect_outputs, history, prompt, job, inline_used)
+        try:  # surface ComfyUI warnings/errors from this job in the worker log
+            with open(comfy_log, "rb") as f:
+                f.seek(log_mark)
+                interesting = [l for l in f.read().decode(errors="replace").splitlines()
+                               if re.search(r"warn|error|missing|unexpected|fail|dtype|clip|traceback", l, re.I)]
+                for l in interesting[-40:]:
+                    print(f"[comfy] {l}", flush=True)
+        except Exception:
+            pass
+        if not outputs:
+            outputs = _collect_new_files(started, job, inline_used)
+            print(f"[handler] fallback sweep — {len(outputs)} file(s) in output/", flush=True)
+        print(f"[handler] done — {len(outputs)} output(s)", flush=True)
+        return {"outputs": outputs, "texts": texts}
 
 
 if __name__ == "__main__":
     threading.Thread(target=_boot_in_bg, daemon=True).start()
-    runpod.serverless.start({"handler": handler})
+    runpod.serverless.start({"handler": handler, "concurrency_modifier": lambda cur: 2})
